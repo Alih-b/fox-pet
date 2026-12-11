@@ -101,6 +101,79 @@ window.__ModuleLoader__.load({
 			const BOB_PERIOD = 375 // ms per footfall, matching the 6-frame trot
 			const ANIM_SETTLE = 0.04 // a small compression when the animation changes
 
+			// Sleep breathing, as a fraction of her height and the period of one breath.
+			//
+			// It is a uniform scale about her feet -- the only local deformation one flat
+			// sprite allows -- so the whole drawing rises and falls and the head, furthest
+			// from the origin, moves most. At 0.0315 that was 4.1 px on a 130 px fox, and the
+			// top of the inhale is exactly where it peaks: reported as "she gets a bit
+			// bigger -- very small change, but it is obvious". Measured, this channel is the
+			// smoothest thing she does (largest second difference over a whole nap: 0.00008,
+			// against 0.041 for the worst row-swap pop), so what is visible there is the
+			// amplitude, not a hitch. 0.015 is 2 px: still a breath, no longer a size change
+			// you catch out of the corner of your eye.
+			const SLEEP_BREATH = 0.015
+			const SLEEP_BREATH_MS = 2200
+
+			// The greeting's body. Measured across a click, the body used to do nothing at
+			// all while the paw moved: squash was flat for the whole 200-750 ms of the wave
+			// and only fired twice, a row-swap pop on the way in and another on the way out.
+			// Pop, six hundred milliseconds of dead stillness, pop -- with a four-frame hand
+			// pump in the middle of it.
+			//
+			// The first attempt commanded the two springs at per-beat poses, and that was
+			// wrong in a subtler way. The squash spring's period is about 460 ms, two thirds
+			// of the whole 660 ms wave: asked to track five beats it lagged each one by
+			// roughly 120 ms and rang after every one of them. That is the "body lags and
+			// shakes" in the report. A gesture this short cannot be sprung -- it has to be
+			// drawn, exactly on the clip clock, which is what greetKey does below. The springs
+			// stay for impacts (landings, leaps, ANIM_SETTLE), which are impulses and what a
+			// spring is actually for.
+			//
+			// There is deliberately NO rotation channel: a whole-body tilt laid over the
+			// drawn pose double-counts, and the first attempt leaned her the OTHER way and
+			// she rocked.
+			//
+			// Keys sit on the wave's own frame boundaries, so retiming the clip retimes the
+			// body with it. Six keys for five slots: the last is the exit settle. Positive
+			// compresses her about the feet, as everywhere else, and the whole arc is 0.064
+			// -- about eight pixels of height on a 130 px fox, half the first attempt.
+			//
+			//             boundary:    0       1       2       3       4       5
+			//             pose:    neutral  paw-up   peak  paw-up  settle  (rest)
+			//             ms:          0     120     200     390     500     660
+			const GREET_SQUASH = [0.022, 0.012, -0.042, -0.030, 0.018, 0.022]
+
+			// ...and the swing that has to be taken back out.
+			//
+			// Every greeting cell is drawn with the WHOLE fox slid sideways. Best fit over
+			// the full drawing (not a centroid, and not one band): cell 1 sits 1 px left of
+			// cell 0, cell 2 sits 7 px right of cell 1, and dy = 0 throughout -- it is a
+			// slide, not a lean. At 0.625 that is +/-4.4 screen px of hair, chest, tail and
+			// paw moving together, twice, inside 330 ms. That is the report exactly: "her
+			// hair flips left, then right; her tail and her body do the transition too".
+			//
+			// The rotation note above is not this. That one was about not double-counting a
+			// body the art had already moved; this is the opposite correction, because the
+			// drawn slide IS the unwanted motion. Subtracting it holds the body still and
+			// leaves the arm to do the waving.
+			//
+			//             boundary:   0       1       2       3       4       5
+			//             drawn at:   0    -0.6    +3.8    -0.6    -0.6      0   screen px
+			//             offset:     0    +0.6    -3.8    +0.6    +0.6      0
+			const GREET_SHIFT = [0, 0.63, -3.75, 0.63, 0.63, 0]
+
+			// One beat of a channel that is drawn rather than sprung: the value at the head
+			// of this slot, moved to the next key by the clip clock. Smoothstep, not linear,
+			// so no beat begins or ends on a velocity step.
+			function greetKey(keys, frame, acc, durs) {
+			  const from = keys[frame] === undefined ? 0 : keys[frame]
+			  const to = keys[frame + 1] === undefined ? from : keys[frame + 1]
+			  const dur = durs[frame] || 0
+			  const t = dur > 0 ? clamp(acc / dur, 0, 1) : 0
+			  return from + (to - from) * (t * t * (3 - 2 * t))
+			}
+
 			const ROWS = {
 			  idle: { row: 0, frames: 7, fps: 5, sequence: [0, 1, 2, 1, 0, 1, 2, 1, 0, 4, 0, 5, 0, 6], durations: [3600, 90, 110, 90, 3600, 90, 110, 90, 4200, 140, 3800, 120, 4000, 160] },
 			  walk: { row: 1, frames: 8, fps: 8, sequence: [1, 2, 3, 4, 5, 6] },
@@ -181,6 +254,426 @@ window.__ModuleLoader__.load({
 			    ],
 			  },
 			}
+
+			// ── Joint rig ────────────────────────────────────────────────────────────────
+			// The pet is one flat sprite, but it is posed as a small joint hierarchy so an
+			// AgentAnimationConfig can drive it. The contract is fixed:
+			//
+			//   torso  root, pivot 0.5 0.5, rest (0, 0)
+			//   head   child of torso, pivot 0.5 1.0 at the neck base, rest (0, -45)
+			//   tail   child of torso, pivot 1.0 0.5 at the tail root,  rest (-40, 10)
+			//
+			// Transforms are LOCAL and relative to the parent's rest position: `y` on the
+			// head is a position in rig units whose rest value is -45, never an absolute
+			// canvas coordinate. `rotation` is degrees. There is no scale channel: a config
+			// that carries scaleX/scaleY is rejected outright, because zero-scale creep is
+			// the one failure mode that silently stretches the drawing.
+			//
+			// Where the joints sit on this drawing is measured, not derived. RIG_ANCHOR
+			// holds the neck base, the tail root and the torso centre in cell px, because
+			// the contract's offsets are constants to write a config against — not a layout
+			// that lands on this artwork. Taken literally they do not: -45 above the torso
+			// puts the neck across her eyes, and -40,10 puts the tail root out at the tail's
+			// own tip, which is what made the tail hinge in the middle of itself.
+			// xSign is -1 because the art is authored facing left, so rig +x is screen -x.
+			//
+			// rig:begin
+			const RIG_FIT = {
+			  // One rig unit is one source pixel, so a config's "3 units" is 1.9 screen px.
+			  unit: 0.625,
+			  xSign: -1,
+			}
+
+			const FOX_RIG = {
+			  torso: { parent: null, pivot: [0.5, 0.5], rest: [0, 0] },
+			  head: { parent: 'torso', pivot: [0.5, 1.0], rest: [0, -45] },
+			  tail: { parent: 'torso', pivot: [1.0, 0.5], rest: [-40, 10] },
+			}
+
+			// Where the joints actually sit on the drawing, in 120x130 cell px, measured off
+			// the atlas: the neck base under the chin, the root where the tail leaves the
+			// hip, and the torso's centre of mass. The contract's rest offsets are the zero
+			// point a config writes against (head y -45, tail x -40 / y 10) — they are not a
+			// position, so the anatomy lives in these anchors and the offsets are untouched.
+			const RIG_ANCHOR = {
+			  torso: [57.5, 93.75], // source 92,150
+			  head: [55, 75], // source 88,120 — the neck base
+			  tail: [71.875, 76.25], // source 115,122 — the tail root
+			}
+
+			// The drawn area each joint owns, as a polygon in cell px. The head is a polygon
+			// rather than a box because the head is much wider than the neck: a rectangle
+			// that reached the neck would also swallow the shoulder and the top of the tail.
+			// The tail is the mass beside its root; its left edge is the seam with the body.
+			const RIG_REGION = {
+			  head: [[34, 75], [16, 58], [15, 30], [30, 4], [80, 4], [97, 28], [90, 52], [68, 66], [66, 75]],
+			  tail: [[70, 68.75], [106.25, 68.75], [106.25, 113.75], [70, 113.75]],
+			}
+
+			// The torso keeps drawing a band inside each region's *body-side* edge, because
+			// that is the only place a rotating joint vacates pixels. The band is the same
+			// drawing, so it is invisible at rest and reads as the hip or the collar when the
+			// joint moves. It is deliberately absent on the far side: a band there leaves a
+			// second, motionless copy of the tail's orange tip beside the moving one, which
+			// is exactly the "two tails" this shape exists to prevent.
+			const RIG_HOLE = {
+			  // Every hole is strictly *inside* its region and never shares an edge with it:
+			  // two coincident clip edges antialias against each other and leave a hairline
+			  // of background down the seam, which is what showed through on a light UI. The
+			  // band this keeps is wider on the body side, where a rotating joint actually
+			  // vacates pixels.
+			  head: rigScaleAbout(RIG_REGION.head, 0.94),
+			  tail: [[78, 72.75], [104.25, 72.75], [104.25, 111.75], [78, 111.75]],
+			}
+
+			// The requested clips, verbatim. Every one loops, so the first and last keys
+			// hold identical values on every channel they carry.
+			const RIG_ANIMATIONS = {
+			  fox_idle_breathing: {
+			    name: 'fox_idle_breathing',
+			    durationMS: 2600,
+			    loop: true,
+			    timelines: {
+			      // Inhale over roughly 900 ms and exhale over 1700: a held breath is not a
+			      // metronome, and the original 1 Hz bounce read as floating, not breathing.
+			      // Kept to 1.8 units (about 1.1 px) so her feet never leave the floor.
+			      torso: [
+			        { progress: 0.0, transform: { rotation: 0, y: 0 } },
+			        { progress: 0.35, transform: { rotation: -0.4, y: -1.4 } },
+			        { progress: 0.5, transform: { rotation: 0, y: -1.8 } },
+			        { progress: 0.8, transform: { rotation: 0.4, y: -0.5 } },
+			        { progress: 1.0, transform: { rotation: 0, y: 0 } },
+			      ],
+			      head: [
+			        { progress: 0.0, transform: { rotation: 0, y: -45 } },
+			        { progress: 0.5, transform: { rotation: -0.5, y: -44.6 } },
+			        { progress: 1.0, transform: { rotation: 0, y: -45 } },
+			      ],
+			      // No tail channel. A resting tail does not wag, and the constant 1 Hz sway
+			      // was the part that read as mechanical; it moves only on the wag clip.
+			    },
+			  },
+			  fox_tail_wag: {
+			    name: 'fox_tail_wag',
+			    durationMS: 700,
+			    loop: true,
+			    timelines: {
+			      // The greet wave is 660 ms; the wag sits on it instead of running at its
+			      // own tempo.
+			      torso: [
+			        { progress: 0.0, transform: { rotation: 0, y: 0 } },
+			        { progress: 0.25, transform: { rotation: 0.5, y: 0 } },
+			        { progress: 0.5, transform: { rotation: 0, y: 0 } },
+			        { progress: 0.75, transform: { rotation: -0.5, y: 0 } },
+			        { progress: 1.0, transform: { rotation: 0, y: 0 } },
+			      ],
+			      head: [
+			        { progress: 0.0, transform: { rotation: 0, y: -45 } },
+			        { progress: 0.25, transform: { rotation: -1.0, y: -45 } },
+			        { progress: 0.5, transform: { rotation: 0, y: -45 } },
+			        { progress: 0.75, transform: { rotation: 1.0, y: -45 } },
+			        { progress: 1.0, transform: { rotation: 0, y: -45 } },
+			      ],
+			      // One-sided, and 8 degrees rather than 14. The two directions do not cost
+			      // the same: swinging the tail *away* from the hip sweeps the far end over
+			      // the body's own silhouette, and the hip behind it cannot be drawn because
+			      // the torso carries a hole there — so that half detaches and leaves a white
+			      // gap. Swinging it up and back arcs into the band the torso keeps under the
+			      // seam and is clean to well past 8 degrees. Measured over the range:
+			      // -8 deg exposes ~5 px of background, +8 deg exposes ~300.
+			      tail: [
+			        { progress: 0.0, transform: { rotation: 0, x: -40, y: 10 } },
+			        { progress: 0.5, transform: { rotation: -8, x: -40.6, y: 10 } },
+			        { progress: 1.0, transform: { rotation: 0, x: -40, y: 10 } },
+			      ],
+			    },
+			  },
+			  fox_walk_cycle: {
+			    name: 'fox_walk_cycle',
+			    durationMS: 1000,
+			    loop: true,
+			    timelines: {
+			      // The gait bounce already rides on the fox element, so the torso only
+			      // leans here; a second vertical bob would double the footfalls.
+			      torso: [
+			        { progress: 0.0, transform: { rotation: 0, y: 0 } },
+			        { progress: 0.25, transform: { rotation: 1.4, y: -1 } },
+			        { progress: 0.5, transform: { rotation: 0, y: 0 } },
+			        { progress: 0.75, transform: { rotation: -1.4, y: -1 } },
+			        { progress: 1.0, transform: { rotation: 0, y: 0 } },
+			      ],
+			      head: [
+			        { progress: 0.0, transform: { rotation: 0, y: -45 } },
+			        { progress: 0.25, transform: { rotation: -1.0, y: -45 } },
+			        { progress: 0.5, transform: { rotation: 0, y: -45 } },
+			        { progress: 0.75, transform: { rotation: 1.0, y: -45 } },
+			        { progress: 1.0, transform: { rotation: 0, y: -45 } },
+			      ],
+			      // Same one-sided rule as the wag: the tail counter-swings up on the beat
+			      // and returns, which is the direction that does not open the hip seam.
+			      tail: [
+			        { progress: 0.0, transform: { rotation: 0, x: -40, y: 10 } },
+			        { progress: 0.25, transform: { rotation: -3, x: -40.3, y: 10 } },
+			        { progress: 0.5, transform: { rotation: 0, x: -40, y: 10 } },
+			        { progress: 0.75, transform: { rotation: -3, x: -40.3, y: 10 } },
+			        { progress: 1.0, transform: { rotation: 0, x: -40, y: 10 } },
+			      ],
+			    },
+			  },
+			}
+
+			// A key that omits a channel holds the previous key's value, so a config may
+			// animate one channel without restating the others.
+			function rigResolveKeys(keys, rest) {
+			  const resolved = []
+			  let rotation = 0
+			  let x = rest[0]
+			  let y = rest[1]
+			  for (let i = 0; i < keys.length; i += 1) {
+			    const tr = keys[i].transform === undefined ? {} : keys[i].transform
+			    if (typeof tr.rotation === 'number') rotation = tr.rotation
+			    if (typeof tr.x === 'number') x = tr.x
+			    if (typeof tr.y === 'number') y = tr.y
+			    resolved.push({ progress: keys[i].progress, rotation: rotation, x: x, y: y })
+			  }
+			  return resolved
+			}
+
+			// Smoothstep between the bracketing keys: no velocity step at a key, which is
+			// what keeps a looping cycle from ticking at the seam.
+			function rigSampleKeys(resolved, t) {
+			  if (t <= resolved[0].progress) return resolved[0]
+			  const last = resolved[resolved.length - 1]
+			  if (t >= last.progress) return last
+			  for (let i = 1; i < resolved.length; i += 1) {
+			    const b = resolved[i]
+			    if (t <= b.progress) {
+			      const a = resolved[i - 1]
+			      const span = b.progress - a.progress
+			      let u = span > 0 ? (t - a.progress) / span : 1
+			      u = u * u * (3 - 2 * u)
+			      return {
+			        progress: t,
+			        rotation: a.rotation + (b.rotation - a.rotation) * u,
+			        x: a.x + (b.x - a.x) * u,
+			        y: a.y + (b.y - a.y) * u,
+			      }
+			    }
+			  }
+			  return last
+			}
+
+			// [[a, c, e], [b, d, f]] — a rotation about `anchor` plus a local translation.
+			function rigJointMatrix(anchor, rotation, dx, dy) {
+			  const r = (rotation * Math.PI) / 180
+			  const cos = Math.cos(r)
+			  const sin = Math.sin(r)
+			  const a = cos
+			  const b = sin
+			  const c = -sin
+			  const d = cos
+			  return {
+			    a: a,
+			    b: b,
+			    c: c,
+			    d: d,
+			    e: anchor[0] + dx - (a * anchor[0] + c * anchor[1]),
+			    f: anchor[1] + dy - (b * anchor[0] + d * anchor[1]),
+			  }
+			}
+
+			// outer ∘ inner: the child's local transform expressed in the parent's frame.
+			function rigCompose(outer, inner) {
+			  return {
+			    a: outer.a * inner.a + outer.c * inner.b,
+			    b: outer.b * inner.a + outer.d * inner.b,
+			    c: outer.a * inner.c + outer.c * inner.d,
+			    d: outer.b * inner.c + outer.d * inner.d,
+			    e: outer.a * inner.e + outer.c * inner.f + outer.e,
+			    f: outer.b * inner.e + outer.d * inner.f + outer.f,
+			  }
+			}
+
+			function rigPoseAt(cfg, elapsedMs) {
+			  const duration = cfg.durationMS > 0 ? cfg.durationMS : 1
+			  let ms = elapsedMs
+			  if (cfg.loop) ms = ((ms % duration) + duration) % duration
+			  const t = clamp(ms / duration, 0, 1)
+			  const names = ['torso', 'head', 'tail']
+			  const local = {}
+			  for (let i = 0; i < names.length; i += 1) {
+			    const name = names[i]
+			    const rest = FOX_RIG[name].rest
+			    const keys = cfg.timelines === undefined ? undefined : cfg.timelines[name]
+			    if (keys === undefined || keys.length === 0) {
+			      local[name] = { rotation: 0, x: rest[0], y: rest[1] }
+			      continue
+			    }
+			    const sample = rigSampleKeys(rigResolveKeys(keys, rest), t)
+			    local[name] = { rotation: sample.rotation, x: sample.x, y: sample.y }
+			  }
+			  const joint = {}
+			  for (let i = 0; i < names.length; i += 1) {
+			    const name = names[i]
+			    const rest = FOX_RIG[name].rest
+			    const p = local[name]
+			    joint[name] = rigJointMatrix(
+			      RIG_ANCHOR[name],
+			      p.rotation,
+			      RIG_FIT.xSign * (p.x - rest[0]) * RIG_FIT.unit,
+			      (p.y - rest[1]) * RIG_FIT.unit,
+			    )
+			  }
+			  return {
+			    torso: joint.torso,
+			    head: rigCompose(joint.torso, joint.head),
+			    tail: rigCompose(joint.torso, joint.tail),
+			    rotation: { torso: local.torso.rotation, head: local.head.rotation, tail: local.tail.rotation },
+			  }
+			}
+
+			// The structural checks a config has to pass before it is allowed to pose the
+			// drawing. Scale is refused rather than ignored: the renderer has no scale
+			// channel by design, and a silently dropped scale is the bug this prevents.
+			function rigConfigErrors(cfg) {
+			  const errors = []
+			  if (cfg === null || typeof cfg !== 'object') return ['config is not an object']
+			  if (typeof cfg.name !== 'string' || cfg.name.length === 0) errors.push('name is required')
+			  if (!(typeof cfg.durationMS === 'number' && cfg.durationMS > 0)) errors.push('durationMS must be > 0')
+			  if (typeof cfg.loop !== 'boolean') errors.push('loop must be a boolean')
+			  const timelines = cfg.timelines
+			  if (timelines === null || typeof timelines !== 'object') return errors.concat(['timelines is required'])
+			  const names = Object.keys(timelines)
+			  for (let i = 0; i < names.length; i += 1) {
+			    const name = names[i]
+			    if (FOX_RIG[name] === undefined) {
+			      errors.push('unknown joint ' + name)
+			      continue
+			    }
+			    const keys = timelines[name]
+			    if (!Array.isArray(keys) || keys.length < 2) {
+			      errors.push(name + ' needs at least two keys')
+			      continue
+			    }
+			    let previous = -1
+			    for (let k = 0; k < keys.length; k += 1) {
+			      const key = keys[k]
+			      if (!(typeof key.progress === 'number' && key.progress >= 0 && key.progress <= 1)) {
+			        errors.push(name + ' key ' + k + ' progress is out of range')
+			      } else if (key.progress < previous) {
+			        errors.push(name + ' key ' + k + ' progress is not ascending')
+			      } else {
+			        previous = key.progress
+			      }
+			      const tr = key.transform
+			      if (tr === null || typeof tr !== 'object') {
+			        errors.push(name + ' key ' + k + ' has no transform')
+			        continue
+			      }
+			      if ('scaleX' in tr || 'scaleY' in tr) {
+			        errors.push(name + ' key ' + k + ' carries scale; zero-scale creep is forbidden')
+			      }
+			      if (tr.rotation !== undefined && typeof tr.rotation !== 'number') errors.push(name + ' key ' + k + ' rotation is not a number')
+			      if (tr.x !== undefined && typeof tr.x !== 'number') errors.push(name + ' key ' + k + ' x is not a number')
+			      if (tr.y !== undefined && typeof tr.y !== 'number') errors.push(name + ' key ' + k + ' y is not a number')
+			    }
+			    if (cfg.loop === true) {
+			      const first = keys[0]
+			      const last = keys[keys.length - 1]
+			      if (first.progress !== 0 || last.progress !== 1) {
+			        errors.push(name + ' loop must start at 0 and end at 1')
+			      } else {
+			        const channels = ['rotation', 'x', 'y']
+			        for (let c = 0; c < channels.length; c += 1) {
+			          const fv = first.transform[channels[c]]
+			          const lv = last.transform[channels[c]]
+			          const f = typeof fv === 'number' ? fv : null
+			          const l = typeof lv === 'number' ? lv : null
+			          if (f !== l) errors.push(name + '.' + channels[c] + ' does not close (' + f + ' vs ' + l + ')')
+			        }
+			      }
+			    }
+			  }
+			  return errors
+			}
+
+			// Which clip the current state plays. null means the neutral pose, and the flat
+			// sprite is drawn instead, so the cut only exists while a clip is driving it.
+			function rigFor(state) {
+			  if (state.anim === 'greet' || state.anim === 'alert' || state.anim === 'play') return 'fox_tail_wag'
+			  if (state.anim === 'walk' && state.mode === 'walk' && state.vx === 0) return 'fox_walk_cycle'
+			  if (state.anim === 'idle' && state.mode === 'idle') return 'fox_idle_breathing'
+			  return null
+			}
+
+			// Scale a polygon about its own centroid — how a hole is inset, so the band it
+			// leaves is even around a shape that is not a box.
+			function rigScaleAbout(points, k) {
+			  let cx = 0
+			  let cy = 0
+			  for (let i = 0; i < points.length; i += 1) {
+			    cx += points[i][0]
+			    cy += points[i][1]
+			  }
+			  cx = cx / points.length
+			  cy = cy / points.length
+			  const out = []
+			  for (let i = 0; i < points.length; i += 1) {
+			    out.push([cx + (points[i][0] - cx) * k, cy + (points[i][1] - cy) * k])
+			  }
+			  return out
+			}
+
+			function rigFlatten(rings) {
+			  const parts = []
+			  for (let r = 0; r < rings.length; r += 1) {
+			    const ring = rings[r]
+			    for (let i = 0; i < ring.length; i += 1) parts.push(ring[i][0] + 'px ' + ring[i][1] + 'px')
+			    parts.push(ring[0][0] + 'px ' + ring[0][1] + 'px')
+			  }
+			  return parts.join(', ')
+			}
+
+			// Subpaths, so each hole is a hole. `polygon()` cannot do this: with one ring the
+			// connector that joins the outer loop to a hole crosses the shape and flips the
+			// parity on one side of it, which punched a wedge out of her neck and shoulder.
+			function rigPath(rings) {
+			  const parts = []
+			  for (let r = 0; r < rings.length; r += 1) {
+			    const ring = rings[r]
+			    for (let i = 0; i < ring.length; i += 1) {
+			      parts.push((i === 0 ? 'M' : 'L') + ring[i][0] + ' ' + ring[i][1])
+			    }
+			    parts.push('Z')
+			  }
+			  return parts.join(' ')
+			}
+
+			function rigTorsoClip() {
+			  const outer = [[0, 0], [CW, 0], [CW, CH], [0, CH]]
+			  return 'path(evenodd, "' + rigPath([outer, RIG_HOLE.head, RIG_HOLE.tail]) + '")'
+			}
+
+			function rigJointClip(region) {
+			  return 'polygon(' + rigFlatten([region]) + ')'
+			}
+
+			function rigLayerStyle(matrix, region) {
+			  return {
+			    position: 'absolute',
+			    left: 0,
+			    top: 0,
+			    width: CW + 'px',
+			    height: CH + 'px',
+			    overflow: 'hidden',
+			    clipPath: region === null ? rigTorsoClip() : rigJointClip(region),
+			    transformOrigin: '0 0',
+			    transform: 'matrix(' + matrix.a + ',' + matrix.b + ',' + matrix.c + ',' + matrix.d + ',' + matrix.e + ',' + matrix.f + ')',
+			    willChange: 'transform',
+			    pointerEvents: 'none',
+			  }
+			}
+			// rig:end
 
 			function clamp(v, lo, hi) {
 			  if (v < lo) return lo
@@ -264,9 +757,16 @@ window.__ModuleLoader__.load({
 			      swayPhase: 0,
 			      squash: 0,
 			      squashV: 0,
+			      // The greeting's lateral correction: the art's own whole-drawing slide,
+			      // subtracted so the wave does not carry her sideways. Render-only.
+			      greetShift: 0,
 			      mode: 'idle',
 			      modeMs: 0,
 			      modeDur: 4000,
+			      // The joint clip currently loaded and its own clock, so a change of clip
+			      // always starts at progress 0 instead of inheriting the last one's phase.
+			      rig: null,
+			      rigMs: 0,
 			      idleMs: 0,
 			      action: null,
 			      drag: false,
@@ -355,8 +855,40 @@ window.__ModuleLoader__.load({
 			      // height and different weight. A small compression on the change turns it
 			      // into a step she takes rather than one she is suddenly in. It rides the
 			      // same spring as a landing, so it settles instead of clicking.
-			      n.squash = clamp(n.squash + ANIM_SETTLE, 0, SQUASH_LAND_MAX)
-			      n.squashV = 0
+			      //
+			      // The floor is a real stretch, not zero. Clamped to 0 this ERASED every
+			      // negative squash on the very tick it was set: a click's acknowledgement
+			      // pop and the take-off of a play both went from scaleY 1.07 to 1.0 in one
+			      // frame, which is a jolt and more of the shaking being reported here. One
+			      // floor, one fix, and every caller of this function is covered rather than
+			      // only the path that got noticed.
+			      //
+			      // Skipped across the greeting, in BOTH directions. Its own curve opens and
+			      // closes on a compression (+0.022) and those ARE its row-swap settles at
+			      // each end. Stacking this kick on either end only makes the two fight --
+			      // and on the way out it doubled the exit pop to 0.087, measured.
+			      //
+			      // Skipped across the whole sleep, in BOTH directions, and that one is a
+			      // different argument from the greeting's.
+			      //
+			      // Everywhere else the kick is a step between two upright poses and the
+			      // motion around it hides it. The nap has no such motion: into it, the
+			      // sleep pose is then held for 25-50 s with nothing moving but the breath,
+			      // so a 4.1% compression delivered in a single frame is a size pop. And out
+			      // of it, the wake measured 6.2% in one frame -- the largest discontinuity
+			      // in the entire cycle, three times the next largest anywhere in the nap --
+			      // fired at the moment she uncurls, exactly when the eye is already reading
+			      // the pose change and does not need a second size change on top of it.
+			      //
+			      // Both land on her head, which is the point furthest from the feet the
+			      // scale happens about. Reported twice as "during the nap, for a very short
+			      // moment, she gets a bit bigger -- small, but obvious"; with both skipped
+			      // the nap's scale range is exactly the breath's range.
+			      const inSleep = n.anim === 'sleep' || n.animLoaded === 'sleep'
+			      if (n.anim !== 'greet' && n.animLoaded !== 'greet' && !inSleep) {
+			        n.squash = clamp(n.squash + ANIM_SETTLE, -SQUASH_JUMP, SQUASH_LAND_MAX)
+			        n.squashV = 0
+			      }
 			      n.animLoaded = n.anim
 			    }
 
@@ -470,6 +1002,23 @@ window.__ModuleLoader__.load({
 			      if (n.squash < 0.0004 && n.squash > -0.0004 && n.squashV < 0.01 && n.squashV > -0.01) {
 			        n.squash = 0
 			        n.squashV = 0
+			      }
+			      // Drawn, not sprung. The greeting's pose is resolved straight off the clip
+			      // clock, so it cannot lag a beat or ring after one -- which is the whole
+			      // complaint the spring could not answer. Handing the value back to the
+			      // spring when the clip ends IS the exit settle: she relaxes from whatever
+			      // the last key left her at instead of snapping to rest.
+			      if (n.anim === 'greet') {
+			        n.squash = greetKey(GREET_SQUASH, n.frame, n.acc, a.durs)
+			        n.squashV = 0
+			        // And the same clock takes the art's whole-drawing slide back out, so
+			        // the wave moves her arm instead of moving her.
+			        n.greetShift = greetKey(GREET_SHIFT, n.frame, n.acc, a.durs)
+			      } else if (s.greetShift !== 0) {
+			        // Interrupted mid-wave (grabbed, tucked in): slide back instead of
+			        // snapping the three pixels the offset was holding.
+			        n.greetShift = s.greetShift * (1 - Math.min(1, dt / 150))
+			        if (n.greetShift < 0.01 && n.greetShift > -0.01) n.greetShift = 0
 			      }
 			      if (n.lean < 0.0004 && n.lean > -0.0004 && n.leanV < 0.01 && n.leanV > -0.01) {
 			        n.lean = 0
@@ -615,6 +1164,16 @@ window.__ModuleLoader__.load({
 			      // Everything that can change anim has now run, so bring the loaded
 			      // programme back in step before the frame is drawn.
 			      syncAnim(n)
+
+			      // The joint rig rides on the same tick. Its clock only runs while a clip
+			      // is loaded, and resets when the clip changes so a loop starts at 0.
+			      const rigName = rigFor(n)
+			      if (rigName !== n.rig) {
+			        n.rig = rigName
+			        n.rigMs = 0
+			      } else if (rigName !== null) {
+			        n.rigMs = n.rigMs + dt
+			      }
 
 			      return n
 			    }
@@ -892,8 +1451,11 @@ window.__ModuleLoader__.load({
 			              perch(n, n.bottom)
 			              return
 			            }
+			            // No acknowledgement pop on the click any more. It was a -0.07
+			            // stretch, nine pixels taller, and alongside the greeting's own
+			            // gather it had nothing left to do but fight it. Her reaction to a
+			            // poke is the beat table now: she compresses first, then opens.
 			            wake(n, 'greet')
-			            if (n.squash === 0) n.squash = -SQUASH_JUMP * 0.5
 			            pause(n, 6000 + rnd() * 6000)
 			          })
 			          return
@@ -1028,7 +1590,10 @@ window.__ModuleLoader__.load({
 			      // Asleep she is not frozen: a slow thoracic heave rides on top of the
 			      // pose spring, so the sleeping row breathes instead of holding a still.
 			      // Volume-conserving: what she gains in height she gives back in width.
-			      const breath = s.mode === 'sleep' ? Math.sin((s.modeMs / 2200) * 2 * Math.PI) * 0.0315 : 0
+			      // See SLEEP_BREATH for why it is this small.
+			      const breath = s.mode === 'sleep'
+			        ? Math.sin((s.modeMs / SLEEP_BREATH_MS) * 2 * Math.PI) * SLEEP_BREATH
+			        : 0
 			      const stretched = 1 + s.squash - breath * 0.5
 			      const squashed = 1 - s.squash + breath
 
@@ -1038,7 +1603,7 @@ window.__ModuleLoader__.load({
 			      const bob = walking ? Math.sin((s.gait / BOB_PERIOD) * 2 * Math.PI) * BOB_AMP : 0
 
 			      const positioned = stageW > 0
-			      const px = positioned ? s.x * stageW - CW / 2 + sway : 0
+			      const px = positioned ? s.x * stageW - CW / 2 + sway + s.greetShift : 0
 			      // rotate() sits before scaleX() so the tilt is applied in screen space and
 			      // does not mirror with her: leaning into travel looks the same both ways.
 			      const motion = 'rotate(' + s.lean + 'rad) scaleX(' + (s.facing * stretched) + ') scaleY(' + squashed + ')'
@@ -1129,18 +1694,47 @@ window.__ModuleLoader__.load({
 			        pointerEvents: 'none',
 			      }
 
+			      // The joint layers. While a clip is loaded the cell is drawn as three
+			      // masked copies of the same sprite — torso, then head, then tail — each
+			      // posed by its own affine matrix, so the hierarchy composes in order. At
+			      // the neutral pose the three tiles are pixel-identical to the flat sprite,
+			      // which is why the swap in and out of a clip is invisible.
+			      const rigCfg = s.rig !== null && s.rig !== undefined ? RIG_ANIMATIONS[s.rig] : null
+			      const rigPose = rigCfg !== null && rigCfg !== undefined ? rigPoseAt(rigCfg, s.rigMs) : null
+
+			      function rigLayer(joint, region, matrix) {
+			        return React.createElement(
+			          'div',
+			          { 'data-fox-joint': joint, style: rigLayerStyle(matrix, region) },
+			          React.createElement('img', {
+			            src: s.src,
+			            alt: '',
+			            draggable: false,
+			            style: imgStyle,
+			          }),
+			        )
+			      }
+
 			      const inner = s.imgStatus === 'failed'
 			        ? React.createElement('div', { style: fallbackStyle }, '\uD83E\uDD8A')
-			        : React.createElement(
-			            'div',
-			            { style: clipStyle },
-			            React.createElement('img', {
-			              src: s.src,
-			              alt: '',
-			              draggable: false,
-			              style: imgStyle,
-			            }),
-			          )
+			        : rigPose !== null
+			          ? React.createElement(
+			              'div',
+			              { 'data-fox-pet': 'rig', style: clipStyle },
+			              rigLayer('torso', null, rigPose.torso),
+			              rigLayer('head', RIG_REGION.head, rigPose.head),
+			              rigLayer('tail', RIG_REGION.tail, rigPose.tail),
+			            )
+			          : React.createElement(
+			              'div',
+			              { style: clipStyle },
+			              React.createElement('img', {
+			                src: s.src,
+			                alt: '',
+			                draggable: false,
+			                style: imgStyle,
+			              }),
+			            )
 
 			      return React.createElement(
 			        'div',

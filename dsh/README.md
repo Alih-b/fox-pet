@@ -48,16 +48,34 @@ stands in for the parse and lint checks a module would normally get.
 
 ## Installing into DSH
 
-The port ships as a DSH plugin bundle. Install the package into a profile, list
-it in that profile's bundles, and restart the profile once:
+One command from the repository root does the whole install:
 
 ```bash
-dsh plugin --profile web add dsh-fox-pet@link:/path/to/this/checkout
+./install.sh dsh
 ```
 
-Then add the package to `$DSH_HOME/profiles/web/package.json`:
+It builds `lib/client.js` from `fox-pet.client.js`, runs the full test suite,
+and then installs into `$DSH_HOME/profiles/web` — everything the runtime reads:
+the `link:` dependency, the `dsh.profile.bundles` entry, the
+`node_modules/dsh-fox-pet` symlink and the lockfile row. Then restart the
+profile once:
+
+```bash
+dsh web
+```
+
+The host half registers `/fox-pet/spritesheet.webp`; the browser half registers
+the fox in the `shell.overlay` slot.
+
+For a different profile, `DSH_FOX_PET_PROFILE=name ./install.sh dsh`. The
+installer can be re-run at any time; it is idempotent and repairs a stale
+install (see below).
+
+What it installs, mechanically, if you would rather do it by hand — a `link:`
+dependency and a bundles entry in the profile's `package.json`:
 
 ```json
+"dependencies": { "dsh-fox-pet": "link:/path/to/this/checkout/dsh" },
 "dsh": {
   "profile": {
     "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "dsh-fox-pet"]
@@ -65,8 +83,9 @@ Then add the package to `$DSH_HOME/profiles/web/package.json`:
 }
 ```
 
-Restart `dsh web`. The host half registers `/fox-pet/spritesheet.webp`; the
-browser half registers the fox in the `shell.overlay` slot.
+…plus `node_modules/dsh-fox-pet` symlinked at that directory. `dsh plugin
+--profile web add dsh-fox-pet@link:…` writes the dependency but not the bundles
+entry, which is why the installer does all of it in one step.
 
 Two declarations make this work, and both are required:
 
@@ -97,6 +116,15 @@ shipped static fallback, which is where browser authentication lives.
 `lib/client.js` is generated. Edit `fox-pet.client.js` and run
 `npm run build:client`; `npm test` fails if the two disagree.
 
+The profile's `link:` **is** the install, and a stale one is invisible: every
+suite passes, the rebuild succeeds, and the browser keeps serving a second copy
+of the package. That happened — the link pointed at a *different* checkout, so
+fixes committed here never reached the pet while everything stayed green.
+`test/verify-install.sh` asserts the four things that rot independently (the
+specifier, the resolved symlink, the lock entry, and whether the bundle is older
+than its source); `--fix` repairs them, and `install.sh` runs it. **If the pet
+stops reflecting a change you just made, run this first.**
+
 ## Checks
 
 ```bash
@@ -104,11 +132,12 @@ npm test                 # all five suites, no dependencies, no network
 npm run test:eyes        # regenerate the eye-state fixture from the atlas and compare
 npm run idle:dump        # print the drawn frame sequence with durations
 npm run verify:deployed  # the same suites against the deployed Package
+npm run verify:install   # the profile link still resolves to this checkout
 ```
 
-`npm test` runs: source shape, engine invariants (225000 ticks), idle/sit
-choreography, emitted CSS, and 74 interaction assertions. It needs nothing but
-Node.
+`npm test` runs: source shape, bundle load, engine invariants (225000 ticks),
+idle/sit choreography, emitted CSS, the joint rig, the greeting motion probe and
+the interaction assertions. It needs nothing but Node.
 
 `test:eyes` is the one script that wants Pillow, because measuring the atlas means
 decoding a webp. It is deliberately outside `npm test`: the eye state `npm test`
@@ -315,6 +344,110 @@ stretch after a fall to the floor: 1.7% from rest, 2.7% with a +30 kick, 7.5%
 with a -32 one). The bounce that used to be visible came from the landing hop
 (`LAND_BOUNCE`, since removed), not from the spring.
 
+The greeting is the one body channel that is **drawn rather than sprung**. The
+spring's period is about 460 ms — two thirds of the whole 660 ms wave — so asked
+to track the wave's beats it lagged each one by roughly 120 ms and rang after
+every one of them. That was the "body lags and shakes" report. `greetSquash`
+resolves her pose straight off the clip clock instead, interpolating between six
+keys that sit on the wave's own frame boundaries; the spring takes the value back
+when the clip ends, and that handover is the exit settle.
+
+It has **no rotation channel**, deliberately: a whole-body tilt laid over the
+drawn pose double-counts, and the first attempt leaned her the *other* way and
+she rocked.
+
+What the drawing carries is a **slide**, and that one is subtracted rather than
+added. Best fit over the whole drawing — not a centroid, and not one band —
+cell 1 sits 1 px left of cell 0 and cell 2 sits 7 px right of cell 1, with dy = 0
+throughout. At 0.625 that is 4.4 screen px of hair, chest, tail and paw moving
+together, twice, inside 330 ms: the wave was moving *her*, not just her paw. That
+is the report — "her hair flips left, then right; her tail and her body do the
+transition too". `GREET_SHIFT` is that slide, negated and keyed to the same clip
+clock as the body, so the drawing is held in place and the arm does the waving.
+
+The row-swap settle (`ANIM_SETTLE`) is skipped across the **whole sleep, in both
+directions**. Everywhere else it is a step between two upright poses with motion
+around it to hide it; the nap has no such motion. Into the sleep pose it fired
+4.1% in a single frame; out of it, at the wake, 6.2% — the largest discontinuity
+in the entire cycle, three times the next largest anywhere in the nap — and both
+land on her head, the point furthest from the feet the scale happens about.
+Measured through a nap they read as her shrinking and springing back. With both
+skipped, the nap's scale range is exactly the breath's range.
+
+The breath itself is a uniform scale about her feet, because that is the only
+local deformation one flat sprite allows, so her head — furthest from the origin —
+moves most. At `SLEEP_BREATH` 0.0315 that was 4.1 px on a 130 px fox, and the top
+of the inhale is exactly where it peaks: reported as "she gets a bit bigger —
+very small change, but it is obvious". It is now 0.015, a 2 px rise. Worth knowing
+before tuning it back up: this channel measured as the smoothest thing she does —
+largest second difference over a whole nap, 0.00008, against 0.041 for the worst
+row-swap pop — so what is visible at the peak is amplitude, never a jump.
+
+## The joint rig
+
+She is one flat sprite, but she is posed as a small joint hierarchy so an
+`AgentAnimationConfig` can drive her. The contract is fixed and lives in the
+`// rig:begin` block of `fox-pet.client.js`:
+
+| joint | parent | pivot | rest offset |
+|---|---|---|---|
+| torso | — | 0.5, 0.5 | 0, 0 |
+| head | torso | 0.5, 1.0 (neck base) | 0, -45 |
+| tail | torso | 1.0, 0.5 (tail root) | -40, 10 |
+
+Transforms are **local**: a config writes positions against the joint's rest
+offset (head `y: -45`, tail `x: -40, y: 10`), never a canvas coordinate, and
+`rotation` is degrees. `scaleX`/`scaleY` are refused rather than ignored —
+`rigConfigErrors` rejects a config that carries one, because a silently dropped
+scale is the failure that stretches the drawing.
+
+The rest offsets are the **zero a config writes against**, not a layout.
+`RIG_ANCHOR` holds where the joints actually are on the drawing, in cell px,
+measured off the atlas: the neck base under the chin, the root where the tail
+leaves the hip, and the torso's centre. The contract's offsets do not land on this
+artwork — `-45` above the torso puts the neck across her eyes, and `-40, 10` puts
+the tail root out at the tail's own tip, which is what made the tail hinge in the
+middle of itself. `xSign` is -1 because the art faces left, so rig +x is screen -x.
+
+At render time the cell is drawn as three clipped copies of the same atlas image —
+torso (an even-odd `path()` with the two joint regions punched out as separate
+subpaths), then head, then tail — each posed by its own affine `matrix()`. The
+torso has to be a `path()` and not a `polygon()`: a single ring cannot punch a
+hole without the connector that joins the outer loop to the hole crossing the
+shape and flipping the fill parity on one side of it, which took a wedge out of
+her neck. The head region is a polygon, not a
+box, because the head is much wider than the neck: a rectangle that reached the
+neck would also swallow the shoulder and the top of the tail. The torso keeps a
+band drawn under each region's **body-side** edge (about 8 px at the hip, a 10%
+collar at the neck), so a rotated joint cannot open a transparent notch. The band
+is deliberately absent on the far side: a band there leaves a second, motionless
+copy of the tail's orange tip beside the moving one — the "two tails" it exists to
+prevent. At the neutral pose the tiles are pixel-identical to the flat sprite, so
+entering and leaving a clip is invisible.
+
+The clips are deliberately gentle. The resting tail does not sway — a still tail
+is not a metronome, and a constant 1 Hz wag was the part that read as mechanical.
+The breath is 2.6 s and 1.8 units, so her feet stay on the floor.
+
+The wag is **one-sided**, and that is a property of the artwork rather than a
+tuning choice. The tail is drawn overlapping her hip, so posing it independently
+means cutting it out of the base image — and then the hip behind it cannot be
+drawn, because the only copy of those pixels was the tail itself. Swing the tail
+up and back and it arcs into the band the torso keeps under the seam: about 5 px
+of background over the whole motion. Swing it the other way and the far end
+crosses her own silhouette with nothing behind it: about 300 px, which reads as
+the tail detaching from the body. Hence `fox_tail_wag` and `fox_walk_cycle` both
+move the tail in the clean direction only. A two-sided wag needs the tail as its
+own layer in the artwork, with the hip behind it reconstructed.
+
+`rigFor` picks the clip: idle → `fox_idle_breathing`, a grounded walk →
+`fox_walk_cycle`, greet/alert/play → `fox_tail_wag`; sleep, falling and spinning
+return `null` and the flat sprite is drawn. The clock resets on every clip change,
+and every shipped clip closes exactly at progress 0 and 1.
+`test/simulate-skeleton.mjs` checks the anchors, the parent/child composition,
+loop closure, that every emitted matrix is rigid (unit columns, orthogonal,
+determinant 1), and the refusal of scale.
+
 ## Gaze — not implemented, and why
 
 Her eyes do **not** follow the pointer. Four attempts were made and each was
@@ -393,10 +526,14 @@ things a reviewer should know rather than discover.
 
 ## Lifetime
 
-This is a **dynamic Cordis plugin**: it lives in the running DSH process only,
-so it disappears when the web server restarts. The Client package needs a
-one-time approval in the UI on first run.
+The plugin is mounted **file-backed** from the host composition: the `web`
+profile names `dsh-fox-pet` in `dsh.profile.bundles` and links it at this
+checkout, so it survives a restart and there is only one copy of the code. The
+Client package still needs a one-time approval in the UI on first run.
 
-To make it permanent it has to become a file-backed plugin mounted from the host
-composition, with a built client bundle. The assets here are already in the
-right place for that.
+A dynamic, in-process Cordis Package is deliberately no longer the mechanism.
+It was one, and it hid a stale install for a whole afternoon: the running
+Package carried its own snapshot of `fox-pet.client.js`, so the file on disk
+and the code in the browser were two copies that nothing compared. The link is
+the single source of truth now, and `test/verify-install.sh` is what keeps it
+honest.

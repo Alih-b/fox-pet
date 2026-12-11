@@ -33,7 +33,11 @@ mkdir -p "$WORK"
 
 TRANSCRIPT=""
 if [ -n "$SESSIONS" ] && [ -d "$SESSIONS" ]; then
-  TRANSCRIPT="$(find "$SESSIONS" -name 'session.v3.jsonl.zstd' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- || true)"
+# Newest transcript wins, whatever format it is in. New sessions write
+# session.v4.jsonl.zstd (producer-owned message sources); older ones v3, and the
+# oldest have no version suffix at all. Matching only v3 once meant this script
+# silently verified an ever-staler file while every new session wrote v4.
+  TRANSCRIPT="$(find "$SESSIONS" \( -name 'session.v4.jsonl.zstd' -o -name 'session.v3.jsonl.zstd' -o -name 'session.jsonl.zstd' \) -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- || true)"
 fi
 
 if [ -n "$TRANSCRIPT" ] && [ -f "$TRANSCRIPT" ]; then

@@ -26,6 +26,11 @@ install_dsh() {
     node "$REPO_DIR/dsh/test/build-bundle.mjs"
     echo " -> Running test validation..."
     npm --prefix "$REPO_DIR/dsh" test
+    # The install IS a profile link, and a stale one is silent: every suite
+    # passes, the rebuild succeeds, and the browser keeps serving a second copy.
+    # Point it at this checkout, and say so if it cannot be pointed.
+    echo " -> Pointing the DSH profile at this checkout..."
+    bash "$REPO_DIR/dsh/test/verify-install.sh" --fix
     npm --prefix "$REPO_DIR/dsh" run verify:deployed
     echo "✔ DSH Fox Pet runtime ready."
   fi
